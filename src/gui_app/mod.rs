@@ -251,7 +251,24 @@ pub fn run() {
         let engine = cx.new(|cx| Engine::real(cx, manager.handle()));
         cx.set_global(EngineHandle(engine));
 
-        let theme = ThemeRegistry::global(cx).default_dark_theme().clone();
+        {
+            let _ = ThemeRegistry::global_mut(cx)
+                .load_themes_from_str(include_str!("../../all-themes.json"))
+                .inspect_err(|e| tracing::error!(error = %e, "Could not load custom themes"));
+        }
+
+        for theme in ThemeRegistry::global(cx).sorted_themes() {
+            tracing::info!(theme = %theme.name, "found theme");
+        }
+
+        let default_theme = ThemeRegistry::global(cx).default_dark_theme().clone();
+        let theme = ThemeRegistry::global(cx)
+            .sorted_themes()
+            .into_iter()
+            .find(|t| t.name == "Catppuccin Mocha")
+            .cloned()
+            .unwrap_or(default_theme);
+
         Theme::update(cx, |current| current.apply_config(&theme));
         open_window(WindowOptions::default(), cx, |_, cx| {
             cx.new(|cx| Coldsonic::new(cx, runtime, manager))

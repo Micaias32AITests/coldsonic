@@ -1,7 +1,7 @@
 # The checklist
 
 - [x] ArtistDetail shows artist's details
-- [ ] Catppuccin
+- [x] Catppuccin
 - [ ] Right Bar
 - [ ] Effects
   - [x] Monoization

@@ -10,6 +10,7 @@
 //! a query back down is pure string work with no guessing.
 
 pub mod db;
+mod identity;
 pub mod manager;
 pub mod offline;
 pub mod scan;
@@ -22,16 +23,19 @@ use std::time::Duration;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-pub use manager::{LibraryHandle, Manager, ManagerEvent, ManagerHandle, ScanOutcome, ScanPlan};
+pub use manager::{
+    LibraryHandle, Manager, ManagerEvent, ManagerHandle, OpenFailure, ScanOutcome, ScanPlan,
+};
+use tokio::sync::{mpsc::error::SendError, oneshot::error::RecvError};
 
 macro_rules! id_newtype {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
         #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-        pub struct $name(String);
+        pub struct $name(gpui_kit::SharedString);
 
         impl $name {
-            pub(crate) fn new(value: impl Into<String>) -> Self {
+            pub(crate) fn new(value: impl Into<gpui_kit::SharedString>) -> Self {
                 Self(value.into())
             }
 
@@ -48,11 +52,13 @@ id_newtype!(
     TrackId
 );
 id_newtype!(
-    /// Opaque artist id. Offline: the artist name itself.
+    /// Opaque artist id. Offline: `mb:<uuid>`, `name:<normalized-name>`, or
+    /// the stable `various-artists` id for compilations.
     ArtistId
 );
 id_newtype!(
-    /// Opaque album id. Offline: `artist\u{0}album`.
+    /// Opaque album id. Offline: the identity key from the scan priority
+    /// chain (`mb-release:<uuid>`, `album-artist:…`, `folder:…`, …).
     AlbumId
 );
 id_newtype!(
@@ -69,6 +75,8 @@ pub struct Track {
     pub artist: Option<String>,
     pub album: Option<String>,
     pub track_no: Option<u32>,
+    #[serde(default)]
+    pub disc_no: Option<u32>,
     pub duration: Duration,
     pub cover: Option<CoverId>,
 }
@@ -99,6 +107,10 @@ pub struct Album {
     pub name: String,
     pub artist: Option<String>,
     pub song_count: u32,
+    #[serde(default)]
+    pub disc_count: Option<u32>,
+    #[serde(default)]
+    pub compilation: bool,
     pub duration: Option<Duration>,
     pub cover: Option<CoverId>,
 }
@@ -121,6 +133,19 @@ pub enum LibraryError {
     NotFound(String),
     #[error("{0}")]
     Invalid(String),
+    #[error("disconnected")]
+    Disconnected,
+}
+
+impl From<RecvError> for LibraryError {
+    fn from(_value: RecvError) -> Self {
+        Self::Disconnected
+    }
+}
+impl<T> From<SendError<T>> for LibraryError {
+    fn from(_value: SendError<T>) -> Self {
+        Self::Disconnected
+    }
 }
 
 /// A user playlist from the global database.

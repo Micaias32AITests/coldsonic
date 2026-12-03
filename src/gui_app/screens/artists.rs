@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use gpui_kit::{
-    EventEmitter, UniformListScrollHandle,
+    EventEmitter, Subscription, UniformListScrollHandle,
     base::{h_flex, v_flex},
     component::ActiveTheme,
     prelude::*,
@@ -13,6 +13,7 @@ use crate::{
         cover::CoverCache,
         screens::{
             HasCovers, LoadState, cover_cell, ensure_cover, placeholder, spawn_load_on_library,
+            subscribe_library,
         },
     },
     library::{Artist, ArtistId, ManagerHandle},
@@ -21,8 +22,8 @@ use crate::{
 pub struct ArtistsView {
     covers: CoverCache,
     artists: LoadState<Vec<Artist>>,
-    manager: ManagerHandle,
     scroll: UniformListScrollHandle,
+    _library_sub: Subscription,
 }
 
 pub enum ArtistsEvent {
@@ -38,18 +39,20 @@ impl HasCovers for ArtistsView {
 }
 
 impl ArtistsView {
-    pub(crate) fn new(cx: &mut Context<'_, ArtistsView>, manager: ManagerHandle) -> Self {
-        Self::load(cx, manager.clone());
+    pub(crate) fn new(cx: &mut Context<'_, ArtistsView>) -> Self {
+        let library_sub = subscribe_library(cx, |_, cx| Self::load(cx));
+        Self::load(cx);
 
         Self {
             covers: CoverCache::default(),
             artists: LoadState::default(),
-            manager,
             scroll: UniformListScrollHandle::new(),
+            _library_sub: library_sub,
         }
     }
 
-    fn load(cx: &mut Context<Self>, manager: ManagerHandle) {
+    fn load(cx: &mut Context<Self>) {
+        let manager = ManagerHandle::get(cx);
         spawn_load_on_library(
             cx,
             async move { manager.artists().await },
@@ -77,7 +80,7 @@ impl ArtistsView {
                             let cover_id = artist.cover.clone();
 
                             if let Some(id) = &cover_id {
-                                ensure_cover(&mut this.covers, this.manager.clone(), cx, id);
+                                ensure_cover(&mut this.covers, cx, id);
                             }
 
                             let cover = cover_cell(

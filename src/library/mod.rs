@@ -23,16 +23,19 @@ use std::time::Duration;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-pub use manager::{LibraryHandle, Manager, ManagerEvent, ManagerHandle, ScanOutcome, ScanPlan};
+pub use manager::{
+    LibraryHandle, Manager, ManagerEvent, ManagerHandle, OpenFailure, ScanOutcome, ScanPlan,
+};
+use tokio::sync::{mpsc::error::SendError, oneshot::error::RecvError};
 
 macro_rules! id_newtype {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
         #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-        pub struct $name(String);
+        pub struct $name(gpui_kit::SharedString);
 
         impl $name {
-            pub(crate) fn new(value: impl Into<String>) -> Self {
+            pub(crate) fn new(value: impl Into<gpui_kit::SharedString>) -> Self {
                 Self(value.into())
             }
 
@@ -130,6 +133,19 @@ pub enum LibraryError {
     NotFound(String),
     #[error("{0}")]
     Invalid(String),
+    #[error("disconnected")]
+    Disconnected,
+}
+
+impl From<RecvError> for LibraryError {
+    fn from(_value: RecvError) -> Self {
+        Self::Disconnected
+    }
+}
+impl<T> From<SendError<T>> for LibraryError {
+    fn from(_value: SendError<T>) -> Self {
+        Self::Disconnected
+    }
 }
 
 /// A user playlist from the global database.

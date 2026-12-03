@@ -237,9 +237,6 @@ pub fn check(root: &Path, files: &HashMap<String, FileStat>) -> io::Result<ScanC
 /// handoff for the actual metadata.
 pub async fn library(plan: ScanPlan, force: bool) -> ScanOutcome {
     let library = plan.library.clone();
-    // Manager state already rejects overlapping scans; this guard keeps the
-    // guarantee even if a caller bypasses it.
-    let _guard = plan.scan_lock.clone().lock_owned().await;
     let result = run(plan, force).await;
     ScanOutcome { library, result }
 }

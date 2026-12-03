@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use gpui_kit::{
-    AnyElement, EventEmitter, UniformListScrollHandle,
+    AnyElement, EventEmitter, Subscription, UniformListScrollHandle,
     base::{h_flex, v_flex},
     component::ActiveTheme,
     prelude::*,
@@ -13,6 +13,7 @@ use crate::{
         cover::CoverCache,
         screens::{
             HasCovers, LoadState, cover_cell, ensure_cover, placeholder, spawn_load_on_library,
+            subscribe_library,
         },
     },
     library::{Album, AlbumId, ManagerHandle},
@@ -25,8 +26,14 @@ pub enum AlbumsEvent {
 pub struct AlbumsView {
     albums: LoadState<Vec<Album>>,
     covers: CoverCache,
-    manager: ManagerHandle,
     scroll: UniformListScrollHandle,
+    _library_sub: Subscription,
+}
+
+impl Drop for AlbumsView {
+    fn drop(&mut self) {
+        tracing::info!("dropping AlbumsView")
+    }
 }
 
 impl EventEmitter<AlbumsEvent> for AlbumsView {}
@@ -38,20 +45,19 @@ impl HasCovers for AlbumsView {
 }
 
 impl AlbumsView {
-    pub fn new(cx: &mut Context<Self>, manager: ManagerHandle) -> Self {
-        let this = Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let library_sub = subscribe_library(cx, |_, cx| Self::load(cx));
+        Self::load(cx);
+        Self {
             albums: LoadState::default(),
             covers: CoverCache::default(),
-            manager: manager.clone(),
             scroll: UniformListScrollHandle::new(),
-        };
-
-        Self::load(cx, manager);
-
-        this
+            _library_sub: library_sub,
+        }
     }
 
-    fn load(cx: &mut Context<Self>, manager: ManagerHandle) {
+    fn load(cx: &mut Context<Self>) {
+        let manager = ManagerHandle::get(cx);
         spawn_load_on_library(
             cx,
             async move { manager.albums().await },
@@ -88,7 +94,7 @@ impl AlbumsView {
                                 let cover_id = album.cover.clone();
 
                                 if let Some(id) = &cover_id {
-                                    ensure_cover(&mut this.covers, this.manager.clone(), cx, id);
+                                    ensure_cover(&mut this.covers, cx, id);
                                 }
 
                                 let cover = cover_cell(

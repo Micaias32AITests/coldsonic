@@ -1,8 +1,10 @@
-use gpui_kit::{AnyElement, Hsla, ObjectFit, Pixels, SharedString, div, img, prelude::*};
+use gpui_kit::{
+    AnyElement, Hsla, ObjectFit, Pixels, SharedString, Subscription, div, img, prelude::*,
+};
 
 use crate::{
     gui_app::cover::{Cover, CoverCache, SMALL_COVER_PX, decode},
-    library::{CoverId, ManagerHandle},
+    library::{CoverId, ManagerEvent, ManagerHandle},
     runtime::RT,
 };
 
@@ -11,6 +13,7 @@ pub mod albums;
 pub mod artist_detail;
 pub mod artists;
 pub mod bottom_bar;
+pub mod settings;
 pub mod sidebar;
 pub mod tracks;
 
@@ -93,6 +96,30 @@ pub fn spawn_load_on_library<T, V>(
     .detach();
 }
 
+/// Re-fetch a screen's data whenever the manager's committed rows change.
+///
+/// Held in a `Subscription` field on the screen: dropping it unsubscribes.
+/// Reloading unconditionally is fine because manager queries are FIFO — a
+/// later reload cannot be overtaken by an earlier in-flight one.
+pub fn subscribe_library<T>(
+    cx: &mut Context<T>,
+    reload: impl Fn(&mut T, &mut Context<T>) + 'static,
+) -> Subscription
+where
+    T: 'static,
+{
+    let events = ManagerHandle::events(cx);
+    cx.subscribe(&events, move |this, _, event: &ManagerEvent, cx| {
+        if matches!(
+            event,
+            ManagerEvent::LibrariesChanged { .. } | ManagerEvent::LibraryUpdated { .. }
+        ) {
+            reload(this, cx);
+            cx.notify();
+        }
+    })
+}
+
 pub fn cover_cell(cover: Option<&Cover>, size: Pixels, placeholder_color: Hsla) -> AnyElement {
     let fallback = move || {
         div()
@@ -127,7 +154,6 @@ pub trait HasCovers {
 
 pub fn ensure_cover<T: HasCovers + 'static>(
     covers: &mut CoverCache,
-    manager: ManagerHandle,
     cx: &mut Context<T>,
     id: &CoverId,
 ) {
@@ -136,16 +162,11 @@ pub fn ensure_cover<T: HasCovers + 'static>(
     }
     let fetch_id = id.clone();
 
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let rt = RT::get(cx);
-
-    rt.spawn(async move {
-        let _ = tx.send(manager.cover(&fetch_id, SMALL_COVER_PX).await);
-    });
-
     let cover_id = id.clone();
     cx.spawn(async move |this, cx| {
-        let Ok(result) = rx.await else { return };
+        let result = ManagerHandle::get_async(cx)
+            .cover(fetch_id, SMALL_COVER_PX)
+            .await;
 
         let cover = match result {
             Ok(bytes) => decode(&bytes),

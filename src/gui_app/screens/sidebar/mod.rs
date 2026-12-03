@@ -1,18 +1,13 @@
 use gpui_kit::prelude::*;
 
-use crate::library::ManagerHandle;
-
 pub mod now_playing;
 pub mod queue;
 
-pub struct RightBar {
-    #[expect(unused)]
-    manager: ManagerHandle,
-}
+pub struct RightBar {}
 
 impl RightBar {
-    pub fn new(_cx: &mut Context<Self>, manager: ManagerHandle) -> Self {
-        Self { manager }
+    pub fn new(_cx: &mut Context<Self>) -> Self {
+        Self {}
     }
 }
 

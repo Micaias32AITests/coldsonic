@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use directories::ProjectDirs;
+use gpui_kit::{App, AppContext, Entity, Global};
 use serde::{Deserialize, Serialize};
 
 use crate::library::LibraryConfig;
@@ -19,6 +20,36 @@ fn libraries_path() -> Option<PathBuf> {
 
 fn settings_path() -> Option<PathBuf> {
     project_dirs().map(|dirs| dirs.config_dir().join("settings.toml"))
+}
+
+pub struct Settings {
+    pub libraries: Vec<LibraryConfig>,
+    pub ui_settings: UiSettings,
+}
+
+#[derive(Debug, Clone)]
+pub struct SettingsHandle(pub Entity<Settings>);
+
+impl Global for SettingsHandle {}
+
+impl SettingsHandle {
+    pub fn get(cx: &App) -> Entity<Settings> {
+        cx.global::<SettingsHandle>().0.clone()
+    }
+
+    pub fn init(cx: &mut App) -> anyhow::Result<()> {
+        let libraries = load_libraries()?;
+        let ui_settings = load_ui_settings();
+
+        let settings = cx.new(|_cx| Settings {
+            libraries,
+            ui_settings,
+        });
+
+        cx.set_global(SettingsHandle(settings));
+
+        Ok(())
+    }
 }
 
 /// Reads the `[[library]]` entries. File IO only — the config types live in

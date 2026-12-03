@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::engine::player::TrackSamples;
-use crate::library::ManagerHandle;
 
 use super::player::AudioPlayer;
 use super::queue::{Queue, QueueEntry};
@@ -19,7 +18,6 @@ pub mod player_source;
 pub struct RealEngine {
     player: AudioPlayer,
     queue: Queue,
-    manager: ManagerHandle,
     /// current track, kept so seek-fallback / Prev-restart can
     /// re-append without another fetch.
     current_track: Option<TrackSamples>,
@@ -32,22 +30,16 @@ pub struct RealEngine {
 }
 
 impl RealEngine {
-    pub fn open(manager: ManagerHandle) -> Self {
+    pub fn open() -> Self {
         Self {
             player: AudioPlayer::open(),
             queue: Queue::new(),
-            manager,
             current_track: None,
             state: PlaybackState::Stopped,
             volume: 1.0,
             generation: 0,
             pending: VecDeque::new(),
         }
-    }
-
-    /// The library handle the entity uses to fetch track bytes.
-    pub fn manager(&self) -> &ManagerHandle {
-        &self.manager
     }
 
     pub fn update(&mut self, msg: EngineMsg) -> EngineResponse {

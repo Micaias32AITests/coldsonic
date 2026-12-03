@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use gpui_kit::{
-    UniformListScrollHandle,
+    Subscription, UniformListScrollHandle,
     base::{h_flex, v_flex},
     component::ActiveTheme,
     div,
@@ -15,6 +15,7 @@ use crate::{
         cover::CoverCache,
         screens::{
             HasCovers, LoadState, cover_cell, ensure_cover, placeholder, spawn_load_on_library,
+            subscribe_library,
         },
     },
     library::{ManagerHandle, Track},
@@ -23,8 +24,8 @@ use crate::{
 pub struct TracksView {
     covers: CoverCache,
     tracks: LoadState<Vec<Track>>,
-    manager: ManagerHandle,
     scroll: UniformListScrollHandle,
+    _library_sub: Subscription,
 }
 
 impl HasCovers for TracksView {
@@ -34,17 +35,19 @@ impl HasCovers for TracksView {
 }
 
 impl TracksView {
-    pub(crate) fn new(cx: &mut Context<'_, TracksView>, manager: ManagerHandle) -> Self {
-        Self::load(cx, manager.clone());
+    pub(crate) fn new(cx: &mut Context<'_, TracksView>) -> Self {
+        let library_sub = subscribe_library(cx, |_, cx| Self::load(cx));
+        Self::load(cx);
         Self {
             covers: CoverCache::default(),
             tracks: LoadState::default(),
-            manager,
             scroll: UniformListScrollHandle::new(),
+            _library_sub: library_sub,
         }
     }
 
-    fn load(cx: &mut Context<Self>, manager: ManagerHandle) {
+    fn load(cx: &mut Context<Self>) {
+        let manager = ManagerHandle::get(cx);
         spawn_load_on_library(
             cx,
             async move { manager.tracks().await },
@@ -77,7 +80,7 @@ impl TracksView {
                             let cover_id = track.cover.clone();
 
                             if let Some(id) = &cover_id {
-                                ensure_cover(&mut this.covers, this.manager.clone(), cx, id);
+                                ensure_cover(&mut this.covers, cx, id);
                             }
 
                             let cover = cover_cell(

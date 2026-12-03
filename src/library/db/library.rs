@@ -233,31 +233,54 @@ impl LibraryDb {
 
     /// Compare the stored scan signature with the expected one and clear
     /// `scan_complete` on a mismatch.
+    ///
+    /// This never writes the signature itself: the stored signature describes
+    /// the rows that last committed, and only `write_scan` updates it. A
+    /// mismatched signature therefore keeps clearing the flag on every open
+    /// until a scan commits new rows.
     pub async fn apply_signature(&self, signature: &ScanSignature) -> Result<(), LibraryError> {
-        let entries = [
-            ("scan_mode", signature.scan_mode.as_str()),
-            ("never_split_hash", signature.never_split_hash.as_str()),
-            ("root", signature.root.as_str()),
-            ("identifier", signature.identifier.as_str()),
-            ("scanner_version", signature.scanner_version.as_str()),
-        ];
-
-        let mut mismatch = false;
-        for (key, value) in entries {
-            let stored: Option<String> = sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await?;
-            if stored.as_deref() != Some(value) {
-                mismatch = true;
-                self.set_meta(key, value).await?;
-            }
-        }
-
-        if mismatch {
+        if self.signature().await?.as_ref() != Some(signature) {
             self.set_meta("scan_complete", "0").await?;
         }
         Ok(())
+    }
+
+    /// The signature of the rows currently in the database, or `None` when the
+    /// library has never committed a scan.
+    pub async fn signature(&self) -> Result<Option<ScanSignature>, LibraryError> {
+        let query = || sqlx::query_scalar("SELECT value FROM meta WHERE key = ?");
+
+        let scan_mode = query().bind("scan_mode").fetch_optional(&self.pool).await?;
+        let Some(scan_mode) = scan_mode else {
+            return Ok(None);
+        };
+        let never_split_hash = query()
+            .bind("never_split_hash")
+            .fetch_optional(&self.pool)
+            .await?;
+        let root = query().bind("root").fetch_optional(&self.pool).await?;
+        let identifier = query()
+            .bind("identifier")
+            .fetch_optional(&self.pool)
+            .await?;
+        let scanner_version = query()
+            .bind("scanner_version")
+            .fetch_optional(&self.pool)
+            .await?;
+
+        let (Some(never_split_hash), Some(root), Some(identifier), Some(scanner_version)) =
+            (never_split_hash, root, identifier, scanner_version)
+        else {
+            return Ok(None);
+        };
+
+        Ok(Some(ScanSignature {
+            scan_mode,
+            never_split_hash,
+            root,
+            identifier,
+            scanner_version,
+        }))
     }
 
     pub async fn scan_complete(&self) -> Result<bool, LibraryError> {
@@ -662,4 +685,10 @@ pub fn resolve(root: &Path, relative: &str) -> PathBuf {
         path.push(part);
     }
     path
+}
+
+pub enum ScanCause {
+    NeverScanned,
+    SignatureChanged,
+    FilesChanged(String),
 }

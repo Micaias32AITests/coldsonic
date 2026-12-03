@@ -28,6 +28,13 @@
     dbus
   ];
 in {
+  env.LD_LIBRARY_PATH = lib.makeLibraryPath (with pkgs; [
+    wayland
+    libxkbcommon
+    vulkan-loader
+    libGL
+  ]);
+
   # https://devenv.sh/basics/
   env.GREET = "devenv";
 

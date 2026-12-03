@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use gpui_kit::{
-    EventEmitter, UniformListScrollHandle,
+    EventEmitter, Subscription, UniformListScrollHandle,
     base::{Button, StyledExt, h_flex, v_flex},
     component::ActiveTheme,
     div,
@@ -15,10 +15,10 @@ use crate::{
         cover::CoverCache,
         screens::{
             HasCovers, LoadState, cover_cell, ensure_cover, placeholder, spawn_load_on_library,
+            subscribe_library,
         },
     },
     library::{AlbumId, ArtistDetail, ArtistId, ManagerHandle},
-    runtime::RT,
 };
 
 pub enum ArtistDetailEvent {
@@ -28,8 +28,8 @@ pub enum ArtistDetailEvent {
 pub struct ArtistDetailView {
     detail: LoadState<ArtistDetail>,
     covers: CoverCache,
-    manager: ManagerHandle,
     scroll: UniformListScrollHandle,
+    _library_sub: Subscription,
 }
 
 impl EventEmitter<ArtistDetailEvent> for ArtistDetailView {}
@@ -41,23 +41,26 @@ impl HasCovers for ArtistDetailView {
 }
 
 impl ArtistDetailView {
-    pub fn new(cx: &mut Context<Self>, manager: ManagerHandle, artist_id: ArtistId) -> Self {
+    pub fn new(cx: &mut Context<Self>, artist_id: ArtistId) -> Self {
+        let reload_id = artist_id.clone();
+        let library_sub = subscribe_library(cx, move |_, cx| Self::load(cx, reload_id.clone()));
         let this = Self {
             detail: LoadState::Loading,
             covers: CoverCache::default(),
-            manager: manager.clone(),
             scroll: UniformListScrollHandle::new(),
+            _library_sub: library_sub,
         };
 
-        Self::load(cx, manager, artist_id);
+        Self::load(cx, artist_id);
 
         this
     }
 
-    fn load(cx: &mut Context<Self>, manager: ManagerHandle, artist_id: ArtistId) {
+    fn load(cx: &mut Context<Self>, artist_id: ArtistId) {
+        let manager = ManagerHandle::get(cx);
         spawn_load_on_library(
             cx,
-            async move { manager.artist(&artist_id).await },
+            async move { manager.artist(artist_id).await },
             |this, load_state| {
                 this.detail = load_state;
             },
@@ -65,7 +68,6 @@ impl ArtistDetailView {
     }
 
     fn header(&self, cx: &mut Context<'_, Self>, detail: &ArtistDetail) -> impl IntoElement {
-        let manager = self.manager.clone();
         let artist_id = detail.artist.id.clone();
 
         h_flex()
@@ -88,16 +90,12 @@ impl ArtistDetailView {
                     .child(
                         h_flex().child(Button::new("shuffle").child("Play Shuffled").on_click(
                             move |_event, _window, cx| {
-                                let manager = manager.clone();
                                 let artist_id = artist_id.clone();
 
-                                let (tx, rx) = tokio::sync::oneshot::channel();
-                                RT::get(cx).spawn(async move {
-                                    let _ = tx.send(manager.artist_tracks(artist_id).await);
-                                });
-
                                 cx.spawn(async move |cx| {
-                                    let Ok(Ok(tracks)) = rx.await else {
+                                    let Ok(tracks) =
+                                        ManagerHandle::get_async(cx).artist_tracks(artist_id).await
+                                    else {
                                         return;
                                     };
 
@@ -136,7 +134,7 @@ impl ArtistDetailView {
                             let cover_id = album.cover.clone();
 
                             if let Some(id) = &cover_id {
-                                ensure_cover(&mut this.covers, this.manager.clone(), cx, id);
+                                ensure_cover(&mut this.covers, cx, id);
                             }
 
                             let cover = cover_cell(
@@ -182,8 +180,7 @@ impl Render for ArtistDetailView {
         };
 
         if let Some(ref cover_id) = detail.artist.cover {
-            let manager = self.manager.clone();
-            ensure_cover(&mut self.covers, manager, cx, cover_id);
+            ensure_cover(&mut self.covers, cx, cover_id);
         }
 
         v_flex()

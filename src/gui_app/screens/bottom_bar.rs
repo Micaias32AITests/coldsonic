@@ -27,7 +27,6 @@ use crate::{
         screens::cover_cell,
     },
     library::ManagerHandle,
-    runtime::RT,
 };
 
 /// Logical cover size in the bar.
@@ -44,7 +43,6 @@ pub struct BottomBar {
     volume: Entity<SliderState>,
     _volume_sub: Subscription,
     current_cover: Cover,
-    manager: ManagerHandle,
     now_playing: Option<NowPlaying>,
     /// Draft seek position (0.0–1.0) while the user drags the progress slider.
     seeking: Option<f32>,
@@ -77,7 +75,7 @@ impl From<Cover> for Option<cover::Cover> {
 }
 
 impl BottomBar {
-    pub fn new(cx: &mut Context<Self>, manager: ManagerHandle) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let engine = EngineHandle::get(cx);
 
         let sub = cx.subscribe(&engine, |this, engine, event: &EngineEvent, cx| {
@@ -155,7 +153,6 @@ impl BottomBar {
             volume,
             _volume_sub: volume_sub,
             current_cover: Cover::None,
-            manager,
             now_playing,
             seeking: None,
             last_volume,
@@ -190,19 +187,10 @@ impl BottomBar {
 
         self.current_cover = Cover::Loading(track.clone());
 
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let rt = RT::get(cx);
-        let manager = self.manager.clone();
-
-        rt.spawn(async move {
-            let res = manager.cover(&cover_id, SMALL_COVER_PX).await;
-            let _ = tx.send((track, res));
-        });
-
         cx.spawn(async move |this, cx| {
-            let Ok((track, res)) = rx.await else {
-                return;
-            };
+            let res = ManagerHandle::get_async(cx)
+                .cover(cover_id, SMALL_COVER_PX)
+                .await;
 
             this.update(cx, |this, cx| {
                 this.current_cover = match res {

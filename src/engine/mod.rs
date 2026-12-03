@@ -10,19 +10,22 @@
 //! into an emitted event or a byte fetch.
 
 pub mod mock;
+pub mod mpris;
 pub mod player;
 pub mod queue;
 pub mod real;
 
 use std::time::Duration;
 
+use crate::engine::mpris::{MprisEvent, MprisMsg, MprisPlayback};
 use crate::engine::player::{TrackSamples, decode_to_samples};
 use crate::library::{ManagerHandle, TrackId};
-use crate::runtime::RT;
 
 use gpui_kit::{App, Context, Entity, EventEmitter, Global};
 pub use queue::{Queue, QueueEntry, QueueEntryId};
 use rand::{Rng, RngExt};
+use tokio::sync::mpsc;
+use tracing::warn;
 
 /// How often the entity ticks playback. Matches the old UI subscription.
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
@@ -153,7 +156,7 @@ impl From<crate::library::LibraryError> for EngineError {
 /// sink, which is why the engine must live on the UI thread as an entity.
 #[derive(Debug)]
 pub enum Engine {
-    Real(real::RealEngine),
+    Real(real::RealEngine, mpsc::Sender<MprisMsg>),
 }
 
 /// Global handle to the one engine entity. Views clone the `Entity` out of it;
@@ -174,9 +177,30 @@ impl EventEmitter<EngineEvent> for Engine {}
 impl Engine {
     /// Build the engine and start its tick loop. The loop holds a weak handle,
     /// so it stops when the entity is dropped.
-    pub fn real(cx: &mut Context<Self>, manager: ManagerHandle) -> Self {
+    pub fn real(cx: &mut Context<Self>) -> Self {
         Self::start_tick_loop(cx);
-        Self::Real(real::RealEngine::open(manager))
+        let (event_tx, mut event_rx) = mpsc::channel(100);
+        let (msg_tx, msg_rx) = mpsc::channel(100);
+
+        cx.spawn(async move |_, cx| {
+            let _ = mpris::start(cx, msg_rx, event_tx).await;
+        })
+        .detach();
+
+        // Desktop-shell commands (play/pause/next/seek/volume) come back on
+        // this channel; apply them on the entity's thread, never on souvlaki's.
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = event_rx.recv().await {
+                if this
+                    .update(cx, |engine, cx| engine.on_mpris_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self::Real(real::RealEngine::open(), msg_tx)
     }
 
     // ---- commands: the public API views call -------------------------------
@@ -224,7 +248,7 @@ impl Engine {
 
     pub fn volume(&self) -> f32 {
         match self {
-            Engine::Real(real) => real.volume(),
+            Engine::Real(real, _) => real.volume(),
         }
     }
 
@@ -234,13 +258,13 @@ impl Engine {
 
     pub fn repeat(&self) -> RepeatMode {
         match self {
-            Engine::Real(real) => real.repeat(),
+            Engine::Real(real, _) => real.repeat(),
         }
     }
 
     pub fn set_repeat(&mut self, repeat: RepeatMode) {
         match self {
-            Engine::Real(real) => real.set_repeat(repeat),
+            Engine::Real(real, _) => real.set_repeat(repeat),
         }
     }
 
@@ -252,7 +276,7 @@ impl Engine {
 
     pub fn now_playing(&self) -> Option<NowPlaying> {
         match self {
-            Engine::Real(engine) => engine.now_playing(),
+            Engine::Real(engine, _) => engine.now_playing(),
         }
     }
 
@@ -262,7 +286,7 @@ impl Engine {
     /// command methods.
     pub fn queue(&self) -> std::collections::vec_deque::Iter<'_, QueueEntry> {
         match self {
-            Engine::Real(engine) => engine.queue(),
+            Engine::Real(engine, _) => engine.queue(),
         }
     }
 
@@ -271,28 +295,124 @@ impl Engine {
     /// Drive playback; called by the tick loop, not by views.
     pub fn tick(&mut self, cx: &mut Context<Self>) {
         let (events, response) = match self {
-            Engine::Real(engine) => engine.tick(),
+            Engine::Real(engine, _) => engine.tick(),
         };
         for event in events {
-            cx.emit(event);
+            self.emit_event(event, cx);
         }
         self.respond(response, cx);
     }
 
     fn dispatch(&mut self, msg: EngineMsg, cx: &mut Context<Self>) {
         let response = match self {
-            Engine::Real(engine) => engine.update(msg),
+            Engine::Real(engine, _) => engine.update(msg),
         };
         self.respond(response, cx);
+    }
+
+    /// Emit to UI subscribers and mirror to MPRIS. Both paths are driven from
+    /// here so a tick event (`Stopped` at the end of the queue, …) is never
+    /// visible to the UI but missing from the desktop shell.
+    fn emit_event(&mut self, event: EngineEvent, cx: &mut Context<Self>) {
+        self.send_mpris_msg(cx, event.clone());
+        cx.emit(event);
     }
 
     /// Turn a core response into an emitted event or a byte fetch.
     fn respond(&mut self, response: EngineResponse, cx: &mut Context<Self>) {
         match response {
             EngineResponse::Nothing => {}
-            EngineResponse::Event(event) => cx.emit(event),
+            EngineResponse::Event(event) => self.emit_event(event, cx),
             EngineResponse::LoadTrack { generation, id } => {
                 self.fetch_track(generation, id, cx);
+            }
+        }
+    }
+
+    fn send_mpris_msg(&self, cx: &Context<Self>, event: EngineEvent) {
+        let Engine::Real(real, tx) = self;
+
+        let position = real
+            .now_playing()
+            .map_or(Duration::ZERO, |now| now.position);
+        let volume = real.volume();
+
+        // `UpdateNowPlaying` fires every tick; only volume is sent from it
+        // (the service dedups), because MPRIS clients interpolate position
+        // between explicit state changes and seeks.
+        let messages: Vec<MprisMsg> = match event {
+            EngineEvent::PlaybackStarted(track) => vec![
+                MprisMsg::Metadata {
+                    title: track.title,
+                    artist: track.artist,
+                    album: track.album,
+                    duration: Some(track.duration),
+                },
+                MprisMsg::Playback {
+                    state: MprisPlayback::Playing,
+                    position,
+                },
+            ],
+            EngineEvent::TrackFinished(_) => Vec::new(),
+            EngineEvent::Paused => vec![MprisMsg::Playback {
+                state: MprisPlayback::Paused,
+                position,
+            }],
+            EngineEvent::Resumed => vec![MprisMsg::Playback {
+                state: MprisPlayback::Playing,
+                position,
+            }],
+            EngineEvent::Stopped => vec![MprisMsg::Playback {
+                state: MprisPlayback::Stopped,
+                position: Duration::ZERO,
+            }],
+            EngineEvent::SeekDone => vec![MprisMsg::Position(position)],
+            EngineEvent::UpdateNowPlaying => vec![MprisMsg::Volume(volume)],
+            // The engine follows every error with `Stopped`, which updates
+            // MPRIS; there is no separate error surface in MPRIS.
+            EngineEvent::Error(_) => Vec::new(),
+        };
+
+        if messages.is_empty() {
+            return;
+        }
+
+        let tx = tx.clone();
+        cx.spawn(async move |_this, _cx| {
+            for message in messages {
+                if tx.send(message).await.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Apply a desktop-shell command. This runs on the entity thread, so it
+    /// can dispatch into the playback core like any other view command.
+    fn on_mpris_event(&mut self, event: MprisEvent, cx: &mut Context<Self>) {
+        match event {
+            MprisEvent::Play => self.dispatch(EngineMsg::Resume, cx),
+            MprisEvent::Pause => self.dispatch(EngineMsg::Pause, cx),
+            MprisEvent::Toggle => self.dispatch(EngineMsg::Toggle, cx),
+            MprisEvent::Next => self.dispatch(EngineMsg::Next, cx),
+            MprisEvent::Previous => self.dispatch(EngineMsg::Prev, cx),
+            MprisEvent::Stop => self.dispatch(EngineMsg::Stop, cx),
+            MprisEvent::Seek(position) => self.dispatch(EngineMsg::Seek(position), cx),
+            MprisEvent::SeekBy { forward, amount } => {
+                let Some(now) = self.now_playing() else {
+                    return;
+                };
+                let target = if forward {
+                    now.position.saturating_add(amount)
+                } else {
+                    now.position.saturating_sub(amount)
+                };
+                self.dispatch(EngineMsg::Seek(target.min(now.duration)), cx);
+            }
+            MprisEvent::SetVolume(volume) => self.dispatch(EngineMsg::SetVolume(volume), cx),
+            MprisEvent::SetShuffle(_) => {
+                warn!("MPRIS shuffle requests are not supported by the engine yet");
             }
         }
     }
@@ -309,18 +429,10 @@ impl Engine {
     }
 
     fn fetch_track(&self, generation: u64, id: TrackId, cx: &mut Context<Self>) {
-        let manager = match self {
-            Engine::Real(engine) => engine.manager().clone(),
-        };
-        let rt = RT::get(cx);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-
-        rt.spawn(async move {
-            let _ = tx.send(manager.track_bytes(&id).await);
-        });
+        let manager = ManagerHandle::get(cx);
 
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.await else { return };
+            let result = manager.track_bytes(id).await;
 
             this.update(cx, |this, cx| {
                 this.bytes_ready(
@@ -350,49 +462,49 @@ impl Engine {
 
     pub fn monoization(&self) -> Monoization {
         match self {
-            Engine::Real(real) => real.monoization(),
+            Engine::Real(real, _) => real.monoization(),
         }
     }
 
     pub fn set_monoization(&mut self, state: Monoization) {
         match self {
-            Engine::Real(real) => real.set_monoization(state),
+            Engine::Real(real, _) => real.set_monoization(state),
         }
     }
 
     pub fn is_reverse(&self) -> bool {
         match self {
-            Engine::Real(real) => real.is_reverse(),
+            Engine::Real(real, _) => real.is_reverse(),
         }
     }
 
     pub fn set_reverse(&mut self, state: bool) {
         match self {
-            Engine::Real(real) => real.set_reverse(state),
+            Engine::Real(real, _) => real.set_reverse(state),
         }
     }
 
     pub fn speed(&self) -> f32 {
         match self {
-            Engine::Real(real) => real.speed(),
+            Engine::Real(real, _) => real.speed(),
         }
     }
 
     pub fn set_speed(&mut self, speed: f32) {
         match self {
-            Engine::Real(real) => real.set_speed(speed),
+            Engine::Real(real, _) => real.set_speed(speed),
         }
     }
 
     pub fn reverb(&self) -> f32 {
         match self {
-            Engine::Real(real) => real.reverb(),
+            Engine::Real(real, _) => real.reverb(),
         }
     }
 
     pub fn set_reverb(&mut self, reverb: f32) {
         match self {
-            Engine::Real(real) => real.set_reverb(reverb),
+            Engine::Real(real, _) => real.set_reverb(reverb),
         }
     }
 }

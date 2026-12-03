@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use gpui_kit::{
-    UniformListScrollHandle,
+    Subscription, UniformListScrollHandle,
     base::{StyledExt, h_flex, v_flex},
     component::{ActiveTheme, button::Button},
     div,
@@ -16,6 +16,7 @@ use crate::{
         format_duration,
         screens::{
             HasCovers, LoadState, cover_cell, ensure_cover, placeholder, spawn_load_on_library,
+            subscribe_library,
         },
     },
     library::{AlbumDetail, AlbumId, ManagerHandle},
@@ -24,8 +25,8 @@ use crate::{
 pub struct AlbumDetailView {
     covers: CoverCache,
     detail: LoadState<AlbumDetail>,
-    manager: ManagerHandle,
     scroll: UniformListScrollHandle,
+    _library_sub: Subscription,
 }
 
 impl HasCovers for AlbumDetailView {
@@ -35,24 +36,23 @@ impl HasCovers for AlbumDetailView {
 }
 
 impl AlbumDetailView {
-    pub fn new(
-        cx: &mut Context<'_, AlbumDetailView>,
-        manager: ManagerHandle,
-        album_id: AlbumId,
-    ) -> Self {
-        Self::load(cx, manager.clone(), album_id);
+    pub fn new(cx: &mut Context<'_, AlbumDetailView>, album_id: AlbumId) -> Self {
+        let reload_id = album_id.clone();
+        let library_sub = subscribe_library(cx, move |_, cx| Self::load(cx, reload_id.clone()));
+        Self::load(cx, album_id);
         Self {
             covers: CoverCache::default(),
             detail: LoadState::default(),
-            manager,
             scroll: UniformListScrollHandle::new(),
+            _library_sub: library_sub,
         }
     }
 
-    fn load(cx: &mut Context<Self>, manager: ManagerHandle, album_id: AlbumId) {
+    fn load(cx: &mut Context<Self>, album_id: AlbumId) {
+        let manager = ManagerHandle::get(cx);
         spawn_load_on_library(
             cx,
-            async move { manager.album(&album_id).await },
+            async move { manager.album(album_id).await },
             |this, load_state| this.detail = load_state,
         );
     }
@@ -119,8 +119,7 @@ impl Render for AlbumDetailView {
         };
 
         if let Some(ref cover_id) = detail.album.cover {
-            let manager = self.manager.clone();
-            ensure_cover(&mut self.covers, manager, cx, cover_id);
+            ensure_cover(&mut self.covers, cx, cover_id);
         }
 
         v_flex()
@@ -136,8 +135,6 @@ impl Render for AlbumDetailView {
                     cx.processor(move |this, range: Range<usize>, _window, cx| {
                         range
                             .map(|i| {
-                                let manager = this.manager.clone();
-
                                 let Some(detail) = this.detail.loaded() else {
                                     unreachable!("should be loaded");
                                 };
@@ -150,7 +147,7 @@ impl Render for AlbumDetailView {
                                 let cover_id = track.cover.clone();
 
                                 if let Some(id) = &cover_id {
-                                    ensure_cover(&mut this.covers, manager, cx, id);
+                                    ensure_cover(&mut this.covers, cx, id);
                                 }
 
                                 let cover = cover_cell(

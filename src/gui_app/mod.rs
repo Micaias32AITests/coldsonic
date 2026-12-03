@@ -5,19 +5,25 @@ pub mod screens;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, Entity, Subscription, WindowOptions, application, assets,
-    base::{h_flex, v_flex},
-    component::{ActiveTheme, Theme, ThemeRegistry, button::Button, separator::Separator},
+    AnyElement, Entity, Subscription, TitlebarOptions, WindowOptions, application,
+    assets::{self, IconName},
+    base::{Button, h_flex, v_flex},
+    component::{
+        ActiveTheme, Theme, ThemeRegistry, WindowExt,
+        separator::Separator,
+        sidebar::{Sidebar, SidebarGroup, SidebarMenuItem},
+    },
     div, init, open_window,
     prelude::*,
     px,
 };
 
 use crate::{
-    config,
+    APP_NAME,
+    config::SettingsHandle,
     engine::EngineHandle,
-    gui_app::screens::{bottom_bar::BottomBar, sidebar::RightBar},
-    library::Manager,
+    gui_app::screens::{bottom_bar::BottomBar, settings::SettingsMenuView, sidebar::RightBar},
+    library::{Manager, ManagerHandle},
 };
 use crate::{
     engine::Engine,
@@ -45,24 +51,48 @@ use crate::{
 struct Coldsonic {
     routes: Vec<StackEntry>,
     bottom_bar: Entity<BottomBar>,
+    left_bar_collapsed: bool,
     right_bar: Entity<RightBar>,
-    manager: Manager,
+    settings: Entity<SettingsMenuView>,
     _runtime: tokio::runtime::Runtime,
 }
 
 impl Coldsonic {
-    fn new(cx: &mut Context<Self>, rt: tokio::runtime::Runtime, manager: Manager) -> Self {
-        let bottom_bar = cx.new(|cx| BottomBar::new(cx, manager.handle()));
-        let sidebar = cx.new(|cx| RightBar::new(cx, manager.handle()));
+    fn new(cx: &mut Context<Self>, rt: tokio::runtime::Runtime) -> Self {
+        let bottom_bar = cx.new(BottomBar::new);
+        let sidebar = cx.new(RightBar::new);
+        let settings = cx.new(|cx| SettingsMenuView::new(cx));
         let mut this = Self {
             routes: Vec::new(),
             right_bar: sidebar,
             bottom_bar,
-            manager,
+            settings,
+            left_bar_collapsed: false,
             _runtime: rt,
         };
 
         this.open_root_route(cx, Route::Albums);
+
+        // Libraries open asynchronously so the first frame is not blocked by
+        // SQLite; screens re-fetch when `LibrariesChanged` arrives.
+        let manager = ManagerHandle::get(cx);
+        let libraries = SettingsHandle::get(cx).read(cx).libraries.clone();
+        cx.spawn(async move |_this, cx| {
+            let _ = cx;
+            match manager.open_libraries(libraries).await {
+                Ok(failures) => {
+                    for failure in failures {
+                        tracing::error!(
+                            library = %failure.library,
+                            error = %failure.error,
+                            "library failed to open"
+                        );
+                    }
+                }
+                Err(err) => tracing::error!(error = %err, "failed to open libraries"),
+            }
+        })
+        .detach();
 
         this
     }
@@ -80,27 +110,37 @@ impl Coldsonic {
     }
 
     fn show_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w(px(200.))
-            .h_full()
-            .bg(cx.theme().sidebar)
-            .child(self.nav_button(cx, "sidebar.albums", "Albums", Route::Albums))
-            .child(self.nav_button(cx, "sidebar.artists", "Artists", Route::Artists))
-            .child(self.nav_button(cx, "sidebar.tracks", "Tracks", Route::Tracks))
-    }
-
-    fn nav_button(
-        &self,
-        cx: &mut Context<Self>,
-        id: &'static str,
-        label: &'static str,
-        route: Route,
-    ) -> Button {
-        Button::new(id)
-            .label(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_root_route(cx, route.clone());
-            }))
+        Sidebar::new("left_bar")
+            .text_size(px(18.))
+            .collapsible(true)
+            .collapsed(self.left_bar_collapsed)
+            .child(
+                SidebarGroup::new("Pages")
+                    .child(
+                        SidebarMenuItem::new("Albums")
+                            .text_size(px(18.))
+                            .icon(IconName::DiscAlbum)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_root_route(cx, Route::Albums);
+                            })),
+                    )
+                    .child(
+                        SidebarMenuItem::new("Artists")
+                            .text_size(px(18.))
+                            .icon(IconName::UserRound)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_root_route(cx, Route::Artists);
+                            })),
+                    )
+                    .child(
+                        SidebarMenuItem::new("Tracks")
+                            .text_size(px(18.))
+                            .icon(IconName::CirclePlay)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_root_route(cx, Route::Tracks);
+                            })),
+                    ),
+            )
     }
 
     fn open_root_route(&mut self, cx: &mut Context<Self>, route: Route) {
@@ -119,30 +159,28 @@ impl Coldsonic {
         cx: &mut Context<Self>,
         route: Route,
     ) -> (Entity<RouteView>, Vec<Subscription>) {
-        let handle = self.manager.handle();
-
         match route {
             Route::Albums => {
-                let albums = cx.new(|cx| AlbumsView::new(cx, handle));
+                let albums = cx.new(AlbumsView::new);
                 let sub = cx.subscribe(&albums, Self::handle_albums_event);
                 (cx.new(|_| RouteView::Albums(albums)), vec![sub])
             }
             Route::Artists => {
-                let artists = cx.new(|cx| ArtistsView::new(cx, handle));
+                let artists = cx.new(ArtistsView::new);
                 let sub = cx.subscribe(&artists, Self::handle_artists_event);
                 (cx.new(|_cx| RouteView::Artists(artists)), vec![sub])
             }
             Route::Tracks => {
-                let tracks = cx.new(|cx| TracksView::new(cx, handle));
+                let tracks = cx.new(TracksView::new);
                 (cx.new(|_cx| RouteView::Tracks(tracks)), Vec::new())
             }
             Route::ArtistDetail(id) => {
-                let art_detail = cx.new(|cx| ArtistDetailView::new(cx, handle, id));
+                let art_detail = cx.new(|cx| ArtistDetailView::new(cx, id));
                 let sub = cx.subscribe(&art_detail, Self::handle_artist_detail_event);
                 (cx.new(|_cx| RouteView::ArtistDetail(art_detail)), vec![sub])
             }
             Route::AlbumDetail(id) => {
-                let alb_detail = cx.new(|cx| AlbumDetailView::new(cx, handle, id));
+                let alb_detail = cx.new(|cx| AlbumDetailView::new(cx, id));
                 (cx.new(|_cx| RouteView::AlbumDetail(alb_detail)), Vec::new())
             }
         }
@@ -187,7 +225,6 @@ impl Coldsonic {
         }
     }
 
-    #[expect(unused)]
     fn pop_route(&mut self, cx: &mut Context<Self>) {
         if !self.routes.is_empty() {
             _ = self.routes.pop();
@@ -211,6 +248,39 @@ impl Render for Coldsonic {
         _window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let top_bar = h_flex()
+            .w_full()
+            .m_2()
+            .gap_4()
+            .child(
+                Button::new("left_bar_collapse")
+                    .text_size(px(18.))
+                    .child(if self.left_bar_collapsed {
+                        IconName::PanelLeftOpen
+                    } else {
+                        IconName::PanelLeftClose
+                    })
+                    .on_click(cx.listener(|this, _event, _window, _cx| {
+                        this.left_bar_collapsed = !this.left_bar_collapsed
+                    })),
+            )
+            .child(
+                Button::new("settings_menu")
+                    .text_size(px(18.))
+                    .child(IconName::Settings)
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        let settings = this.settings.clone();
+                        window.open_dialog(cx, move |dialog, _window, _cx| {
+                            dialog.w(px(800.)).h(px(800.)).child(settings.clone())
+                        });
+                    })),
+            )
+            .child(
+                Button::new("back")
+                    .text_size(px(18.))
+                    .child(IconName::ChevronLeft)
+                    .on_click(cx.listener(|this, _event, _window, cx| this.pop_route(cx))),
+            );
         v_flex()
             .size_full()
             .child(
@@ -223,7 +293,13 @@ impl Render for Coldsonic {
                         h_flex()
                             .size_full()
                             .child(self.show_sidebar(cx))
-                            .child(self.show_route(cx))
+                            .child(
+                                v_flex()
+                                    .size_full()
+                                    .child(top_bar)
+                                    .child(Separator::horizontal())
+                                    .child(self.show_route(cx)),
+                            )
                             .child(self.right_bar.clone()),
                     ),
             )
@@ -239,17 +315,29 @@ struct StackEntry {
 }
 
 pub fn run() {
-    let libraries = config::load_libraries().expect("read libraries.toml");
     let runtime = tokio::runtime::Runtime::new().expect("create tokio runtime");
-    let manager = runtime
-        .block_on(Manager::open(&libraries))
-        .expect("open library");
 
     application().with_assets(assets::AllAssets).run(|cx| {
         init(cx);
+
         cx.set_global(RT(runtime.handle().clone()));
-        let engine = cx.new(|cx| Engine::real(cx, manager.handle()));
+        let engine = cx.new(Engine::real);
         cx.set_global(EngineHandle(engine));
+
+        match Manager::init(cx, runtime.handle().clone()) {
+            Ok(()) => (),
+            Err(e) => {
+                tracing::error!(error = %e, "error starting library manager");
+                panic!("could not start");
+            }
+        }
+        match SettingsHandle::init(cx) {
+            Ok(()) => (),
+            Err(e) => {
+                tracing::error!(error = %e, "error loading settings");
+                panic!("could not start");
+            }
+        }
 
         {
             let _ = ThemeRegistry::global_mut(cx)
@@ -270,9 +358,18 @@ pub fn run() {
             .unwrap_or(default_theme);
 
         Theme::update(cx, |current| current.apply_config(&theme));
-        open_window(WindowOptions::default(), cx, |_, cx| {
-            cx.new(|cx| Coldsonic::new(cx, runtime, manager))
-        })
+        open_window(
+            WindowOptions {
+                app_id: Some(APP_NAME.to_string()),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Coldsonic".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| cx.new(|cx| Coldsonic::new(cx, runtime)),
+        )
         .expect("failed to open_window");
     })
 }

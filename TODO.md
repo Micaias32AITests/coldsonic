@@ -8,6 +8,7 @@
   - [x] speed changes
   - [x] reverse
 - [ ] Settings menu
+- [ ] Setup screen
 - [-] Loop all / Loop once
 - [ ] Playlists
 - [ ] Keybinds

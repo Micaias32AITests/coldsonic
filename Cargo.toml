@@ -22,6 +22,7 @@ symphonia = { version = "0.5.5", features = ["all"] }  # or only the formats you
 num-traits = "0.2.19"
 atomic_float = "1.1.0"
 atomic_enum = "0.3.0"
+souvlaki = "0.9.3"
 
 [dev-dependencies]
 tempfile = "3"
